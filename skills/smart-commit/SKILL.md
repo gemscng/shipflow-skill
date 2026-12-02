@@ -205,10 +205,11 @@ Put these under **Flags** when present, one line each:
 - A file over ~500 changed lines
 - A skipped or failing check
 
-Wait for confirmation before executing. Skip the wait only when the user
-already said to commit without asking, or when no human is present
-(headless or spawned agent runs): then execute the plan and still print
-the plan and the report.
+Wait for confirmation before executing. Skip the wait when the user
+already said to commit without asking, when ShipFlow `auto-pr` is on for
+tracked work, or when no human is present (headless or spawned agent
+runs): then execute immediately, print the plan without the
+`yes / edit / cancel` line, and print the report.
 
 ### Step 5: Execute
 

@@ -11,8 +11,8 @@ issue, and otherwise open one:
 1. Summarize the work from $ARGUMENTS, the current branch, and `git diff`.
 2. Run `renaiss-shipflow issue match "<summary>" --json` (scans the full 1,000-issue
    open window, joins active claims and `relatedPrs`, and returns top candidates
-   plus `issueTrack`). Also check `relatedPrs` (or run `renaiss-shipflow pr match
-   "<summary>" --json`) before duplicating an already-open PR.
+   plus `issueTrack`, `autoPr`, and `autoFix`). Also check `relatedPrs` (or run
+   `renaiss-shipflow pr match "<summary>" --json`) before duplicating an already-open PR.
    - If one clearly covers it → under `auto`, claim with `renaiss-shipflow issue work N --json`
      and report `Tracking under #N — <title>`; under `ask`, confirm first (no duplicate).
      If `claimedBy` is someone else, warn before touching code.
@@ -35,8 +35,10 @@ issue, and otherwise open one:
    open for the rest (/shipflow-pr). Do not hand-write the link. To relate an
    already-open PR, run `renaiss-shipflow pr relate <pr> --apply --json`.
 
-Configure with `renaiss-shipflow config set issue-track auto|ask|off` (default `auto`)
-and `renaiss-shipflow config set auto-relate-pr true|false` (default follows `issue-track=auto`).
+Configure with `renaiss-shipflow config set issue-track auto|ask|off` (default `auto`),
+`renaiss-shipflow config set auto-relate-pr true|false` (default follows `issue-track=auto`),
+`renaiss-shipflow config set auto-pr true|false` (default follows `issue-track=auto`), and
+`renaiss-shipflow config set auto-fix true|false` (default follows `auto-pr`).
 
 <!-- Codex CLI custom prompt (generated from .claude/commands/shipflow-relate.md).
      Install per codex/README.md; harness adaptation: skills/shipflow/references/codex.md -->

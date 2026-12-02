@@ -4225,6 +4225,24 @@ function resolveAutoRelatePr() {
     return cfg.autoRelatePr;
   return resolveIssueTrack() === "auto";
 }
+function resolveAutoPr() {
+  const env = process.env.SHIPFLOW_AUTO_PR;
+  if (env != null && env !== "")
+    return parseBool(env);
+  const cfg = loadConfig();
+  if (cfg.autoPr !== undefined)
+    return cfg.autoPr;
+  return resolveIssueTrack() === "auto";
+}
+function resolveAutoFix() {
+  const env = process.env.SHIPFLOW_AUTO_FIX;
+  if (env != null && env !== "")
+    return parseBool(env);
+  const cfg = loadConfig();
+  if (cfg.autoFix !== undefined)
+    return cfg.autoFix;
+  return resolveAutoPr();
+}
 function resolveLoopMode() {
   return resolveEnumKnob("SHIPFLOW_LOOP_MODE", loadConfig().loopMode, LOOP_MODES, "full");
 }
@@ -12536,11 +12554,15 @@ function registerIssueCommand(program2) {
       }
     }
     const issueTrack = resolveIssueTrack();
+    const autoPr = resolveAutoPr();
+    const autoFix = resolveAutoFix();
     const truncated = open.length >= scanLimit;
     emit(opts, {
       repo,
       query,
       issueTrack,
+      autoPr,
+      autoFix,
       scanned: open.length,
       truncated,
       claimsUnavailable,
@@ -12549,7 +12571,7 @@ function registerIssueCommand(program2) {
       ...relatedPrsUnavailable ? { relatedPrsUnavailable: true } : {}
     }, () => {
       if (matches.length === 0) {
-        console.log(`No matching open issues in ${repo} (scanned ${open.length}; issue-track=${issueTrack}).`);
+        console.log(`No matching open issues in ${repo} (scanned ${open.length}; issue-track=${issueTrack}; auto-pr=${autoPr}; auto-fix=${autoFix}).`);
       } else {
         const rows = matches.map((m) => [
           `#${m.number}`,
@@ -16966,6 +16988,18 @@ var SETTINGS = [
     field: "autoRelatePr",
     set: (v, c) => String(c.autoRelatePr = parseBoolStrict("auto-relate-pr", v)),
     effective: resolveAutoRelatePr
+  },
+  {
+    key: "auto-pr",
+    field: "autoPr",
+    set: (v, c) => String(c.autoPr = parseBoolStrict("auto-pr", v)),
+    effective: resolveAutoPr
+  },
+  {
+    key: "auto-fix",
+    field: "autoFix",
+    set: (v, c) => String(c.autoFix = parseBoolStrict("auto-fix", v)),
+    effective: resolveAutoFix
   },
   {
     key: "loop-mode",

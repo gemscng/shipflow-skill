@@ -19,7 +19,7 @@ un-tracked; never create duplicate issues.
 2. **Find candidates:** `renaiss-shipflow issue match "<summary>" --json`
    (scans the full 1,000-issue open window, joins active claims and related open
    PRs in `relatedPrs`, and returns the top matches plus `issueTrack`: `auto` |
-   `ask` | `off`). Use `renaiss-shipflow pr match "<summary>" --json` (or
+   `ask` | `off`, `autoPr`, and `autoFix`). Use `renaiss-shipflow pr match "<summary>" --json` (or
    `--issue <n>`) to search open PRs directly before opening a duplicate PR. If
    `truncated: true`, raise `--scan-limit` or fall back to
    `renaiss-shipflow issues list --json --limit 2000` before treating the list
@@ -199,25 +199,36 @@ screens, cards and payouts, never table names or routes; those go in
 **What**, **Repro** or the evidence table. Internal work writes one line:
 `**Business flow:** no change — <why>`.
 
-5. Once linked (matched or created), open the PR with `pr create --lint=strict --issue N`
-   (`--partial` for a slice); its footer links the issue. Do not hand-write
-   `Fixes #N` for it. When `--issue` is omitted and `auto-relate-pr` is on
-   (default when `issue-track` is `auto`; toggle with `config set auto-relate-pr
-   true|false` or `--auto-relate` / `--no-auto-relate`), `pr create --lint=strict`
-   conservatively matches an unambiguous, uncontested open issue from the PR
-   title/outcome, links it automatically, and warns on related open PRs. For an
-   already-open PR, inspect or apply its link with `renaiss-shipflow pr relate
-   <pr> --apply --json`.
+5. Once linked (matched or created) and verified, when `auto-pr` is on (default
+   under `issue-track=auto`), branch if on the default branch, commit via
+   `shipflow:smart-commit` without pausing for commit-plan confirmation, push,
+   open with `pr create --lint=strict --issue N` unless this branch already has
+   an open PR (`--partial` for a slice; its footer links the issue — do not
+   hand-write `Fixes #N`), and attach evidence (`issue evidence N --pr <P>`).
+   When `--issue` is omitted and
+   `auto-relate-pr` is on (default when `issue-track` is `auto`; toggle with
+   `config set auto-relate-pr true|false` or `--auto-relate` /
+   `--no-auto-relate`), `pr create --lint=strict` conservatively matches an
+   unambiguous, uncontested open issue from the PR title/outcome, links it
+   automatically, and warns on related open PRs. For an already-open PR, inspect
+   or apply its link with `renaiss-shipflow pr relate <pr> --apply --json`.
+6. When `auto-fix` is on (default when `auto-pr` is on), watch CI and automated
+   reviews after opening or pushing to the PR (`renaiss-shipflow pr ready <pr>
+   --json`, `renaiss-shipflow pr reviews <pr> --json`) and resolve actionable
+   findings up to `max-fix-attempts` (`references/pr-feedback.md`) without
+   auto-merging.
 
 ## Auto mode
 
-Auto-tracking defaults to `auto` (`issue-track`):
+Auto-tracking, auto-PR, and auto-fix default on under `issue-track=auto`:
 
 ```
 renaiss-shipflow config set issue-track auto      # default (or env SHIPFLOW_ISSUE_TRACK=auto)
 renaiss-shipflow config set issue-track ask       # prompt before claiming fuzzy matches or filing
 renaiss-shipflow config set issue-track off       # disable ambient tracking
 renaiss-shipflow config set auto-relate-pr true   # auto-link unambiguous open issues & warn on sibling PRs during PR creation (default follows issue-track=auto; env SHIPFLOW_AUTO_RELATE_PR)
+renaiss-shipflow config set auto-pr true          # auto-commit, push, open/update linked PR, and attach evidence after verified edits (default follows issue-track=auto; env SHIPFLOW_AUTO_PR)
+renaiss-shipflow config set auto-fix true         # watch CI & automated reviews after PR and fix up to max-fix-attempts without auto-merging (default follows auto-pr; env SHIPFLOW_AUTO_FIX)
 ```
 
 Legacy `renaiss-shipflow config set auto-issue true|false` (or env
