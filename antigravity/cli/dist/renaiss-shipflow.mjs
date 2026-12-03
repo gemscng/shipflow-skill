@@ -2932,6 +2932,123 @@ function loopReviewedHead(pr, me, lastHeadAt, opts) {
     return true;
   return !!opts?.headSha && loopReviewedSameHead(pr, opts.headSha);
 }
+function normalizeReviewVerdict(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "approve" || s === "approved")
+    return "approve";
+  if (s === "request_changes" || s === "changes_requested" || s === "needs_changes")
+    return "request_changes";
+  if (s === "comment" || s === "commented")
+    return "comment";
+  return null;
+}
+function extractFurtherFindingDetails(body) {
+  const details = new Map;
+  const sectionIdx = body.indexOf("Further findings");
+  if (sectionIdx === -1)
+    return details;
+  const tail = body.slice(sectionIdx);
+  const endIdx = tail.indexOf("</details>");
+  const block = endIdx === -1 ? tail : tail.slice(0, endIdx);
+  const lines = block.split(`
+`);
+  let currentKey = null;
+  let currentParts = [];
+  const flush = () => {
+    if (currentKey && currentParts.length > 0) {
+      details.set(currentKey, currentParts.join(" | "));
+    }
+    currentKey = null;
+    currentParts = [];
+  };
+  for (const line of lines) {
+    const item = line.match(/^-\s+`([^`]+)`\s+[—-]\s+(.+?)(?:\s+\[(?:critical|high|medium|low)\])?\s*$/);
+    if (item) {
+      flush();
+      const rawPath = item[1].replace(/:\d+(?:-\d+)?$/, "").trim().toLowerCase();
+      const rawIssue = item[2].trim().toLowerCase();
+      currentKey = `${rawPath}|${rawIssue}`;
+      continue;
+    }
+    if (currentKey && /^\s+-\s+(?:before\s*→\s*after|why|fix):/i.test(line)) {
+      currentParts.push(line.trim().replace(/^-\s+/, ""));
+    }
+  }
+  flush();
+  return details;
+}
+function parseShipFlowReviewForHead(pr, headSha, trustedSlug) {
+  const targetHead = commitSha(headSha ?? pr.headRefOid);
+  if (!targetHead)
+    return null;
+  const trusted = (typeof trustedSlug === "string" ? normalizeBotLogin(trustedSlug) : "") || INTENT_GATE_AUDIT_AUTHOR_SLUG;
+  if (!trusted)
+    return null;
+  const reviews = pr.reviews ?? [];
+  let matched = null;
+  for (const r of reviews) {
+    const authorLogin = r.author?.login ?? "";
+    if (!authorLogin || normalizeBotLogin(authorLogin) !== trusted)
+      continue;
+    const rawBody = r.body ?? "";
+    const body = stripQuotedLines(rawBody);
+    const headMatches = [...body.matchAll(SF_PR_REVIEW_HEAD_RE)];
+    if (headMatches.length === 0)
+      continue;
+    const lastHead = headMatches[headMatches.length - 1];
+    const markerHead = lastHead[1].toLowerCase();
+    if (!targetHead.startsWith(markerHead))
+      continue;
+    let verdict = null;
+    let summary = "";
+    const bodyOnlyFindings = [];
+    const detailMap = extractFurtherFindingDetails(rawBody);
+    const stateMatches = [...body.matchAll(SF_PR_REVIEW_STATE_RE)];
+    if (stateMatches.length > 0) {
+      const encoded = stateMatches[stateMatches.length - 1][1];
+      try {
+        const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+        if (parsed && parsed.v === 1) {
+          verdict = normalizeReviewVerdict(parsed.verdict);
+          if (typeof parsed.summary === "string")
+            summary = parsed.summary.trim();
+          if (Array.isArray(parsed.body_only)) {
+            for (const entry of parsed.body_only) {
+              if (!entry || typeof entry !== "object")
+                continue;
+              const p = typeof entry.path === "string" ? entry.path.trim() : "";
+              const issue = typeof entry.issue === "string" ? entry.issue.trim() : "";
+              if (!issue)
+                continue;
+              const detail = detailMap.get(`${p.toLowerCase()}|${issue.toLowerCase()}`);
+              bodyOnlyFindings.push(detail ? { path: p, issue, detail } : { path: p, issue });
+            }
+          }
+        }
+      } catch {}
+    }
+    if (!verdict) {
+      if (r.state === "CHANGES_REQUESTED" || /alt="NEEDS CHANGES\b/.test(body)) {
+        verdict = "request_changes";
+      } else if (r.state === "APPROVED" || /alt="APPROVED\b/.test(body)) {
+        verdict = "approve";
+      } else {
+        verdict = "comment";
+      }
+    }
+    matched = {
+      headSha: targetHead,
+      ...lastHead[2] ? { patchDigest: lastHead[2] } : {},
+      author: authorLogin,
+      submittedAt: r.submittedAt ?? "",
+      verdict,
+      summary,
+      bodyOnlyFindings,
+      requestsChanges: verdict === "request_changes"
+    };
+  }
+  return matched;
+}
 function loopReviewChangeRequestCount(pr) {
   const marker = SHIPFLOW_CONTRACT.markers.loopReview;
   const needle = "needs changes";
@@ -2950,6 +3067,7 @@ function loopReviewChangeRequestCount(pr) {
 }
 function classifyPR(pr, me, opts = {}) {
   let reasons = prAttentionReasons(pr, me);
+  const shipflowReview = parseShipFlowReviewForHead(pr, opts.headSha ?? pr.headRefOid, opts.trustedAppSlug);
   if (opts.unresolvedThreads === 0) {
     reasons = reasons.filter((r) => r !== "review_comments");
   } else if (opts.unresolvedThreads !== undefined && !reasons.includes("review_comments")) {
@@ -2988,9 +3106,11 @@ function classifyPR(pr, me, opts = {}) {
       reasons = [...reasons, "merge_conflict"];
   } else if (ciState === "failing")
     state = "ci_failing";
-  else if (pr.reviewDecision === "CHANGES_REQUESTED")
+  else if (pr.reviewDecision === "CHANGES_REQUESTED" || shipflowReview?.requestsChanges) {
     state = "changes_requested";
-  else if (reasons.includes("review_comments"))
+    if (!reasons.includes("changes_requested"))
+      reasons = [...reasons, "changes_requested"];
+  } else if (reasons.includes("review_comments"))
     state = "review_comments";
   else if (ciState === "pending")
     state = "ci_pending";
@@ -3415,7 +3535,7 @@ function foreignConflictedPRs(mine, all, me, opts = {}) {
     return distrust ? { pr, trusted: false, distrust } : { pr, trusted: true };
   });
 }
-var FAILING, PENDING, NO_VERDICT, APPROVAL_LABELS, REPORTER_REVIEW_REASON, REPORTER_CORRECTION_REASON = "reporter_correction", REWORK_CEILING_REASON = "rework_ceiling", CORRECTION_UNREADABLE_REASON = "correction_unreadable", REPORTER_GATE_STALE_REASON = "reporter_gate_stale", MERGED_UNREVIEWED_REASON = "merged_unreviewed", REVIEW_ROUND_CEILING_REASON = "review_round_ceiling", ESCALATE_ONCE_REASONS, APPROVED_HEAD_MARKER, APPROVED_HEAD_LINE, STALE_APPROVAL_BLOCKER = "stale-approval", INTENT_GATE_NOTICE_HEADLINE = "⏸️ **Merge blocked — awaiting the reporter's confirmation**", LOOP_REVIEWED_MARKER, INTENT_BLOCKER = "unconfirmed interpretation — needs reporter confirmation", INTENT_BLOCKED_BY_DETAIL, INTENT_GATE_OVERRIDE_DETAIL, INTENT_GATE_AUDIT_MARKER, INTENT_GATE_AUDIT_LINE, INTENT_GATE_AUDIT_AUTHOR_SLUG, INTAKE_GATE_AUDIT_MARKER, INTAKE_GATE_AUDIT_LINE, INTAKE_TRUSTED_MARKER, INTAKE_TRUSTED_LINE, REWORK_FROM_MARKER, DEFAULT_MAX_REWORKS = 3, REWORK_FROM_RE, CONFIRMATION_TOKENS, MAX_CORRECTION_CANDIDATES = 5, CORRECTION_EXCERPT_CHARS = 200, SHIPFLOW_FOOTER_PREFIX, ISSUE_LINK_RE, NO_CI_GRACE_HOURS = 0.25, REVIEW_SETTLE_MS = 120000, REVIEW_SETTLE_BLOCKER = "external reviews still settling — last head is too recent and no external review has landed since", REVIEW_SETTLE_UNAVAILABLE = "last-head clock unavailable — never merge on unknown review-settle state", TRUSTED_AUTHOR_ASSOCIATIONS;
+var FAILING, PENDING, NO_VERDICT, APPROVAL_LABELS, REPORTER_REVIEW_REASON, REPORTER_CORRECTION_REASON = "reporter_correction", REWORK_CEILING_REASON = "rework_ceiling", CORRECTION_UNREADABLE_REASON = "correction_unreadable", REPORTER_GATE_STALE_REASON = "reporter_gate_stale", MERGED_UNREVIEWED_REASON = "merged_unreviewed", REVIEW_ROUND_CEILING_REASON = "review_round_ceiling", ESCALATE_ONCE_REASONS, APPROVED_HEAD_MARKER, APPROVED_HEAD_LINE, STALE_APPROVAL_BLOCKER = "stale-approval", INTENT_GATE_NOTICE_HEADLINE = "⏸️ **Merge blocked — awaiting the reporter's confirmation**", LOOP_REVIEWED_MARKER, SF_PR_REVIEW_HEAD_RE, SF_PR_REVIEW_STATE_RE, INTENT_BLOCKER = "unconfirmed interpretation — needs reporter confirmation", INTENT_BLOCKED_BY_DETAIL, INTENT_GATE_OVERRIDE_DETAIL, INTENT_GATE_AUDIT_MARKER, INTENT_GATE_AUDIT_LINE, INTENT_GATE_AUDIT_AUTHOR_SLUG, INTAKE_GATE_AUDIT_MARKER, INTAKE_GATE_AUDIT_LINE, INTAKE_TRUSTED_MARKER, INTAKE_TRUSTED_LINE, REWORK_FROM_MARKER, DEFAULT_MAX_REWORKS = 3, REWORK_FROM_RE, CONFIRMATION_TOKENS, MAX_CORRECTION_CANDIDATES = 5, CORRECTION_EXCERPT_CHARS = 200, SHIPFLOW_FOOTER_PREFIX, ISSUE_LINK_RE, NO_CI_GRACE_HOURS = 0.25, REVIEW_SETTLE_MS = 120000, REVIEW_SETTLE_BLOCKER = "external reviews still settling — last head is too recent and no external review has landed since", REVIEW_SETTLE_UNAVAILABLE = "last-head clock unavailable — never merge on unknown review-settle state", TRUSTED_AUTHOR_ASSOCIATIONS;
 var init_pr_state = __esm(() => {
   init_shipflow_contract_data();
   FAILING = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"]);
@@ -3433,6 +3553,8 @@ var init_pr_state = __esm(() => {
   APPROVED_HEAD_MARKER = SHIPFLOW_CONTRACT.markers.approvedHead;
   APPROVED_HEAD_LINE = new RegExp(`^${APPROVED_HEAD_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s+sha=(\\S+?)\\s*-->$`);
   LOOP_REVIEWED_MARKER = SHIPFLOW_CONTRACT.markers.loopReviewed;
+  SF_PR_REVIEW_HEAD_RE = /<!--\s*shipflow:pr-review\s+head:([0-9a-fA-F]{7,40})(?:\s+patch:([0-9a-f]{16,64}))?\s*-->/g;
+  SF_PR_REVIEW_STATE_RE = /<!--\s*shipflow:pr-review-state\s+v1\s+([A-Za-z0-9_-]+)\s+sig:[0-9a-f]{64}\s*-->/g;
   INTENT_BLOCKED_BY_DETAIL = {
     label: "blocking input: the `needs-reporter-review` label",
     signal: "blocking input: the PR body's interpretation/deviation signal (no label to remove — removal would be a no-op; reply with a confirmation token; token-less path: apply-then-clear)",
@@ -5279,6 +5401,10 @@ function ghPRLastHeadAt(repo, number) {
 }
 function ghPRView(repo, number) {
   const out = _exec(`gh pr view ${number} --repo ${shellQuote(repo)} --json ${PR_FIELDS}`).toString();
+  return JSON.parse(out);
+}
+function ghPRReviewsView(repo, number) {
+  const out = _exec(`gh pr view ${number} --repo ${shellQuote(repo)} --json state,headRefOid,reviews`, { stdio: ["ignore", "pipe", "ignore"] }).toString();
   return JSON.parse(out);
 }
 function ghPRHeadOid(repo, number) {
@@ -8994,7 +9120,10 @@ function pickAutoRelateIssue(query, openIssues, opts = {}) {
   const citedNumbers = extractCitedNumbers((query ?? "").trim());
   const top = candidates[0];
   const second = candidates[1];
-  if (citedNumbers.has(top.number)) {
+  if (citedNumbers.size > 0) {
+    if (!citedNumbers.has(top.number)) {
+      return { matched: null, reason: "no-match", candidates };
+    }
     if (second && citedNumbers.has(second.number)) {
       return { matched: null, reason: "ambiguous", candidates };
     }
@@ -9024,6 +9153,12 @@ function buildPrAutoRelateQuery(title, body) {
     parts.push(outcomeMatch[1].trim());
   }
   return parts.join(" ").trim();
+}
+function hasShipFlowFooterLink(existingBody, issueNumber, linkMode) {
+  const keyword = linkMode === "part-of" ? "Part of" : "Closes";
+  const escaped = SHIPFLOW_FOOTER_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`^\\s*${escaped}.*\\b${keyword}\\s+#${issueNumber}\\b`, "m");
+  return re.test(existingBody ?? "");
 }
 function upsertShipFlowFooter(existingBody, footer) {
   const trimmed = (existingBody ?? "").trimEnd();
@@ -12541,6 +12676,7 @@ function registerIssueCommand(program2) {
     }));
     let relatedPrs = [];
     let relatedPrsUnavailable = false;
+    let relatedPrsError = "";
     if (opts.prs !== false) {
       try {
         const openPrs = ghPRListMatchable(repo, 100);
@@ -12549,8 +12685,10 @@ function registerIssueCommand(program2) {
           branch: localRepoMatches(repo) ? currentLocalBranch() : undefined,
           issueNumbers: matches.slice(0, 5).map((m) => m.number)
         });
-      } catch {
+      } catch (e) {
         relatedPrsUnavailable = true;
+        relatedPrsError = flattenCause(e);
+        console.warn(`⚠️  Could not scan open PRs for related work: ${relatedPrsError}`);
       }
     }
     const issueTrack = resolveIssueTrack();
@@ -12594,6 +12732,9 @@ Related open PR(s):`);
         ]);
         for (const l of renderTable(["PR", "Score", "Match", "Branch", "Title"], prRows))
           console.log(l);
+      } else if (relatedPrsUnavailable) {
+        console.log(`
+⚠️  Related open PR scan unavailable (${relatedPrsError || "gh pr list failed"}).`);
       }
       if (truncated)
         console.warn(`⚠️  scan window full (${open.length}) — older open issues were not scanned.`);
@@ -14511,25 +14652,37 @@ function registerPRCommand(program2) {
     const branch = currentBranch();
     const allowNoIssue = opts.issue === false;
     const autoRelateEnabled = opts.autoRelate === true ? true : opts.autoRelate === false ? false : resolveAutoRelatePr();
-    let issueNumber = allowNoIssue ? undefined : typeof opts.issue === "string" ? parseInt(opts.issue, 10) : detectIssueFromBranch(branch) ?? readBranchIssue(branch);
+    let explicitIssue;
+    if (!allowNoIssue && typeof opts.issue === "string") {
+      const rawIssue = opts.issue.trim();
+      const parsed = /^\d+$/.test(rawIssue) ? parseInt(rawIssue, 10) : NaN;
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new UsageError(`Invalid --issue "${opts.issue}" — expected a positive integer issue number (e.g. --issue 102).`);
+      }
+      explicitIssue = parsed;
+    }
+    let issueNumber = allowNoIssue ? undefined : explicitIssue ?? detectIssueFromBranch(branch) ?? readBranchIssue(branch);
+    let autoRelatedIssue = false;
     const autoRelateQuery = buildPrAutoRelateQuery(opts.title, opts.body);
     let autoRelateHint = "";
     if (!issueNumber && !allowNoIssue && autoRelateEnabled && autoRelateQuery) {
       try {
         const openIssues = ghIssueList(ctx.project.repoFullName, "open", DUPLICATE_SCAN_LIMIT);
         const me = ghCurrentLogin().toLowerCase();
-        const claims = await ctx.client.listClaims(ctx.creds.org, ctx.project.projectId).catch(() => []);
+        const claims = await ctx.client.listClaims(ctx.creds.org, ctx.project.projectId);
         const claimedByOther = new Set(claims.filter((c) => c.repo.toLowerCase() === ctx.project.repoFullName.toLowerCase() && (!me || c.actor.toLowerCase() !== me)).map((c) => c.issueNumber));
         const decision = pickAutoRelateIssue(autoRelateQuery, openIssues, { claimedByOther });
         if (decision.matched) {
           issueNumber = decision.matched.number;
-          recordBranchIssue(issueNumber, branch);
+          autoRelatedIssue = true;
           console.warn(`\uD83D\uDD17 Auto-related PR to #${issueNumber} — ${decision.matched.title} (${decision.reason}, score ${decision.matched.score.toFixed(2)})`);
         } else if (decision.candidates.length > 0) {
           const top = decision.candidates.slice(0, 3).map((c) => `#${c.number} (${c.score.toFixed(2)}) ${c.title}`).join(" · ");
           autoRelateHint = decision.reason === "claimed-by-other" ? `Top match #${decision.candidates[0].number} is claimed by someone else (${top}) — coordinate or pass --issue <n> explicitly.` : `Closest open issue(s): ${top} — pass --issue <n> to link one.`;
         }
-      } catch {}
+      } catch (e) {
+        console.warn(`⚠️  Auto-relate skipped (could not verify open issues/claims): ${flattenCause(e)}`);
+      }
     }
     const baseRef = opts.base ? refExists(opts.base) ? opts.base : refExists(`origin/${opts.base}`) ? `origin/${opts.base}` : null : originHeadRef() ?? defaultBranchRef();
     const changed = baseRef ? changedPaths(baseRef) : { paths: [], ok: false, cmd: "" };
@@ -14570,7 +14723,9 @@ function registerPRCommand(program2) {
           const summary = relatedPrs.map((p) => `#${p.number} [${p.matchReason}] (${p.branch}) ${p.title}`).join(" · ");
           console.warn(`⚠️  Related open PR(s) in ${ctx.project.repoFullName}: ${summary}`);
         }
-      } catch {}
+      } catch (e) {
+        console.warn(`⚠️  Could not scan related open PRs: ${flattenCause(e)}`);
+      }
     }
     const linkMode = opts.partial ? "part-of" : "closes";
     const footer = buildShipFlowFooter(ctx.project.projectName, issueNumber, linkMode);
@@ -14579,6 +14734,9 @@ function registerPRCommand(program2) {
 
 ${footer}` : footer;
     const created = ghPRCreate({ repo: ctx.project.repoFullName, body, title: opts.title, base: opts.base, head: branch, draft: opts.draft });
+    if (autoRelatedIssue && issueNumber) {
+      recordBranchIssue(issueNumber, branch);
+    }
     const headSha = execSync6("git rev-parse HEAD").toString().trim();
     if (opts.loopReview) {
       try {
@@ -14603,6 +14761,9 @@ ${footer}` : footer;
     emit(opts, created, () => console.log(created.url));
     const surface = !changed.ok ? "unknown" : hasVisibleSurface(changed.paths) ? "visible" : "none";
     console.warn(evidenceReminder(created.number, issueNumber || undefined, surface));
+    if (!opts.loopReview && !opts.draft && resolveAutoFix()) {
+      console.warn(`\uD83D\uDCA1 review: await ShipFlow's review and auto-fix findings: renaiss-shipflow pr await-review ${created.number} --json`);
+    }
   }));
   pr.command("merge <number>").description("Merge a PR; signals ShipFlow (no downstream cascade)").option("--mode <mode>", "squash | merge | rebase", "squash").option("--keep-branch", "Don't delete the head branch").option("--json", "Output JSON").option("--yaml", "Output YAML").action(runAction(async (numberStr, opts) => {
     const ctx = await loadCtx(program2);
@@ -14669,7 +14830,13 @@ ${footer}` : footer;
     const gate = evalIntentGate(repo, number, prView);
     const headSha = commitSha(prView.headRefOid);
     const approvedSha = approvedHeadSha(prView.comments);
-    const cl = classifyPR(prView, me, { staleHours, unresolvedThreads, intentBlocked: gate.blocked, headSha });
+    const cl = classifyPR(prView, me, {
+      staleHours,
+      unresolvedThreads,
+      intentBlocked: gate.blocked,
+      headSha,
+      trustedAppSlug: resolveIntentGateAuditAuthorSlug().slug
+    });
     const freshness = ghPRFreshness(repo, prView);
     const lastHead = lastHeadAtOrBlock(repo, number);
     const risk = readRiskGate(repo, number, prView, headSha);
@@ -15191,32 +15358,51 @@ Address + resolve them (pr resolve), then approve (or --force).`));
     if (unknown.length)
       throw new Error(`Unresolved review thread(s) not found: ${unknown.join(", ")}. Refresh pr reviews before acting.`);
     const selected = selectedIds.size ? census.unresolved.filter((t) => selectedIds.has(t.id)) : census.unresolved;
+    let shipflowReview = null;
+    try {
+      const revView = ghPRReviewsView(repo, number);
+      shipflowReview = parseShipFlowReviewForHead(revView, revView.headRefOid, resolveIntentGateAuditAuthorSlug().slug);
+    } catch {}
     const out = {
       number,
-      blocking: census.blocking,
+      blocking: census.blocking || Boolean(shipflowReview?.requestsChanges),
       unresolvedThreads: census.unresolvedThreads,
       externalUnresolved: census.externalUnresolved,
       reviewers: [...new Set(threads.map((t) => t.author).filter(Boolean))],
       threads: selected.map((t) => ({ id: t.id, author: t.author, path: t.path, line: t.line, body: t.body, bodyTruncated: t.bodyTruncated ?? false })),
+      ...shipflowReview ? { shipflowReview } : {},
       ...degradedField(ctx)
     };
     emit(opts, withProvenance(out), () => {
-      if (!census.unresolvedThreads) {
+      if (!census.unresolvedThreads && !shipflowReview?.requestsChanges) {
         console.log(`✅ PR #${number}: no unresolved review threads.`);
         return;
       }
-      console.log(`PR #${number}: ${census.unresolvedThreads} unresolved thread(s)${out.blocking ? " — BLOCKS approval/merge" : ""}`);
-      if (opts.full) {
-        for (const t of selected)
-          console.log(`
+      if (census.unresolvedThreads) {
+        console.log(`PR #${number}: ${census.unresolvedThreads} unresolved thread(s)${out.blocking ? " — BLOCKS approval/merge" : ""}`);
+        if (opts.full) {
+          for (const t of selected)
+            console.log(`
 ${t.id} · ${t.author || "?"} · ${t.path}:${t.line ?? "?"}
 ${t.body}`);
-      } else {
-        const rows = selected.map((t) => [t.id, t.author || "?", `${t.path}:${t.line ?? "?"}`, t.body.split(`
+        } else {
+          const rows = selected.map((t) => [t.id, t.author || "?", `${t.path}:${t.line ?? "?"}`, t.body.split(`
 `)[0].slice(0, 90)]);
-        for (const l of renderTable(["Thread", "Reviewer", "Location", "Comment preview"], rows))
-          console.log(`  ${l}`);
-        console.log(`Read a complete finding: pr reviews ${number} --thread <id> --full`);
+          for (const l of renderTable(["Thread", "Reviewer", "Location", "Comment preview"], rows))
+            console.log(`  ${l}`);
+          console.log(`Read a complete finding: pr reviews ${number} --thread <id> --full`);
+        }
+      }
+      if (shipflowReview?.requestsChanges) {
+        console.log(`
+ShipFlow review (${shipflowReview.headSha.slice(0, 8)}): NEEDS CHANGES — ${shipflowReview.bodyOnlyFindings.length} body-only finding(s)${out.blocking ? " — BLOCKS approval/merge" : ""}`);
+        if (shipflowReview.summary)
+          console.log(`  ${shipflowReview.summary}`);
+        for (const f of shipflowReview.bodyOnlyFindings) {
+          console.log(`  • ${f.path ? `${f.path}: ` : ""}${f.issue}`);
+          if (opts.full && f.detail)
+            console.log(`    ${f.detail}`);
+        }
       }
     }, { pretty: true });
   }));
@@ -15244,6 +15430,122 @@ ${t.body}`);
     const elapsedSeconds = Math.round((Date.now() - started) / 1000);
     emit(opts, { number, ci, elapsedSeconds, ...degradedField(ctx) }, () => console.log(`${ci === "pass" ? "✅" : ci === "fail" ? "❌" : "⏳"} PR #${number} checks: ${ci} after ${elapsedSeconds}s`), { pretty: true });
     if (ci === "pending")
+      process.exit(11);
+  }));
+  pr.command("await-review <number>").description("Block until ShipFlow reviews the PR's current head (bounded by timeout and --max-polls) — returns verdict, inline threads, and body-only findings; exit 0 reviewed/closed, exit 11 still pending").option("--repo <fullname>", "Override target repo").option("--head <sha>", "Target head SHA to wait for (defaults to the PR's current headRefOid)").option("--timeout-minutes <n>", "Bounded wait ceiling in minutes (default 10, max 30)", "10").option("--interval-seconds <n>", "Poll interval in seconds (default 30)", "30").option("--max-polls <n>", "Maximum poll attempts for a single session wait (default 20, max 60)", "20").option("--full", "Include complete inline thread bodies and Further findings details").option("--json", "Output JSON").option("--yaml", "Output YAML").action(runAction(async (numberStr, opts) => {
+    const ctx = await loadGhCtx(program2, opts.repo);
+    const { number, repo } = resolveTarget(ctx, numberStr, opts);
+    if (Number.isNaN(number)) {
+      const msg = `pr await-review: "${numberStr}" is not a PR number`;
+      if (opts.json)
+        console.log(JSON.stringify({ error: msg }));
+      else
+        console.error(`⛔ ${msg}`);
+      process.exit(1);
+    }
+    const MAX_TIMEOUT_MINUTES = 30;
+    const MAX_POLLS_CEILING = 60;
+    const rawTimeout = parseIntOr(opts.timeoutMinutes, 10);
+    const timeoutMinutes = Math.min(MAX_TIMEOUT_MINUTES, rawTimeout);
+    const timeoutMs = timeoutMinutes * 60000;
+    const intervalMs = Math.max(1, parseIntOr(opts.intervalSeconds, 30)) * 1000;
+    const rawMaxPolls = /^\d+$/.test((opts.maxPolls ?? "").trim()) ? parseInt(opts.maxPolls.trim(), 10) : NaN;
+    if (!Number.isSafeInteger(rawMaxPolls) || rawMaxPolls <= 0) {
+      const msg = `pr await-review: invalid --max-polls "${opts.maxPolls}" (expected positive integer, max ${MAX_POLLS_CEILING})`;
+      if (opts.json)
+        console.log(JSON.stringify({ error: msg }));
+      else
+        console.error(`⛔ ${msg}`);
+      process.exit(1);
+    }
+    const maxPolls = Math.min(MAX_POLLS_CEILING, rawMaxPolls);
+    const trustedSlug = resolveIntentGateAuditAuthorSlug().slug;
+    const started = Date.now();
+    let targetHead = opts.head ? commitSha(opts.head) : null;
+    if (opts.head && !targetHead) {
+      const msg = `pr await-review: invalid --head "${opts.head}" (expected 40-char commit SHA)`;
+      if (opts.json)
+        console.log(JSON.stringify({ error: msg }));
+      else
+        console.error(`⛔ ${msg}`);
+      process.exit(1);
+    }
+    let review = null;
+    let prState = "OPEN";
+    let polls = 0;
+    for (;; ) {
+      polls++;
+      const revView = ghPRReviewsView(repo, number);
+      prState = (revView.state ?? "OPEN").toUpperCase();
+      if (!targetHead)
+        targetHead = commitSha(revView.headRefOid);
+      if (!targetHead) {
+        const msg = `pr await-review: could not resolve head SHA for PR #${number}`;
+        if (opts.json)
+          console.log(JSON.stringify({ error: msg }));
+        else
+          console.error(`⛔ ${msg}`);
+        process.exit(1);
+      }
+      if (prState === "MERGED" || prState === "CLOSED")
+        break;
+      review = parseShipFlowReviewForHead(revView, targetHead, trustedSlug);
+      if (review || polls >= maxPolls || Date.now() - started + intervalMs > timeoutMs)
+        break;
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    const isClosed = prState === "MERGED" || prState === "CLOSED";
+    let threads = [];
+    let census = reviewThreadCensus([], ghCurrentLogin());
+    if (!isClosed) {
+      try {
+        threads = ghReviewThreads(repo, number, { fullBodies: opts.full });
+        census = reviewThreadCensus(threads, ghCurrentLogin());
+      } catch {}
+    }
+    const elapsedSeconds = Math.round((Date.now() - started) / 1000);
+    const status = isClosed ? "closed" : review ? "reviewed" : "pending";
+    const verdict = isClosed ? prState.toLowerCase() : review ? review.verdict : "pending";
+    const needsFix = !isClosed && Boolean(review?.requestsChanges || census.unresolvedThreads > 0);
+    const payload = withProvenance({
+      number,
+      headSha: targetHead,
+      status,
+      verdict,
+      needsFix,
+      summary: review?.summary ?? "",
+      unresolvedThreads: census.unresolvedThreads,
+      threads: census.unresolved.map((t) => ({ id: t.id, author: t.author, path: t.path, line: t.line, body: t.body, bodyTruncated: t.bodyTruncated ?? false })),
+      bodyOnlyFindings: review?.bodyOnlyFindings ?? [],
+      polls,
+      maxPolls,
+      elapsedSeconds,
+      ...degradedField(ctx)
+    });
+    emit(opts, payload, () => {
+      if (isClosed) {
+        console.log(`ℹ️  PR #${number} is ${prState} — skipping review wait.`);
+        return;
+      }
+      if (status === "pending") {
+        console.log(`⏳ PR #${number} (${targetHead.slice(0, 8)}): ShipFlow review still pending after ${polls}/${maxPolls} poll(s), ${elapsedSeconds}s`);
+        return;
+      }
+      const icon = needsFix ? "✏️" : "✅";
+      console.log(`${icon} PR #${number} (${targetHead.slice(0, 8)}): ${verdict} · ${census.unresolvedThreads} thread(s) · ${payload.bodyOnlyFindings.length} body-only finding(s) (${polls} poll(s), ${elapsedSeconds}s)`);
+      if (payload.summary)
+        console.log(`  ${payload.summary}`);
+      for (const t of payload.threads) {
+        console.log(`  • [thread ${t.id}] ${t.path}:${t.line ?? "?"} — ${t.body.split(`
+`)[0].slice(0, 100)}`);
+      }
+      for (const f of payload.bodyOnlyFindings) {
+        console.log(`  • [body] ${f.path ? `${f.path}: ` : ""}${f.issue}`);
+        if (opts.full && f.detail)
+          console.log(`    ${f.detail}`);
+      }
+    }, { pretty: true });
+    if (status === "pending")
       process.exit(11);
   }));
   pr.command("note <number>").description("Post a general PR comment WITH the loop marker — the loop's ONLY sanctioned free-text comment path (issue #603): an unmarked comment re-reads as a reporter correction on gated PRs (#477)").option("--repo <fullname>", "Override target repo").option("--body <text>", "Comment body (required)").option("--rework-from <commentId>", "Echo the acted-on comment id so the correction horizon moves (rework replies)").option("--json", "Output JSON").action(runAction(async (numberStr, opts) => {
@@ -15379,7 +15681,7 @@ ${t.body}`);
     if (!explicitIssue && existingIssues.length === 0) {
       const openIssues = ghIssueList(repo, "open", DUPLICATE_SCAN_LIMIT);
       const me = ghCurrentLogin().toLowerCase();
-      const claims = await ctx.client.listClaims(ctx.creds.org, ctx.project.projectId).catch(() => []);
+      const claims = await ctx.client.listClaims(ctx.creds.org, ctx.project.projectId);
       const claimedByOther = new Set(claims.filter((c) => c.repo.toLowerCase() === repo.toLowerCase() && (!me || c.actor.toLowerCase() !== me)).map((c) => c.issueNumber));
       decision = pickAutoRelateIssue(query, openIssues, { claimedByOther });
     }
@@ -15391,8 +15693,9 @@ ${t.body}`);
       issueNumbers: targetIssue ? [targetIssue, ...existingIssues] : existingIssues,
       excludePrNumber: number
     });
+    const linkMode = opts.partial ? "part-of" : "closes";
     let applied = false;
-    let alreadyLinked = targetIssue !== null && existingIssues.includes(targetIssue);
+    const alreadyLinked = targetIssue !== null && existingIssues.includes(targetIssue) && hasShipFlowFooterLink(prView.body ?? "", targetIssue, linkMode);
     if (opts.apply) {
       if (!targetIssue) {
         emit(opts, { repo, pr: number, existingIssues, targetIssue: null, decision, relatedPrs, applied: false, alreadyLinked: false }, () => {
@@ -15408,7 +15711,6 @@ ${t.body}`);
         process.exit(1);
       }
       if (!alreadyLinked) {
-        const linkMode = opts.partial ? "part-of" : "closes";
         const footer = buildShipFlowFooter(ctx.project.projectName, targetIssue, linkMode);
         const updatedBody = upsertShipFlowFooter(prView.body ?? "", footer);
         ghPREditBody(repo, number, updatedBody);
@@ -16107,6 +16409,7 @@ function collectInboxPrRows(repo, me, opts) {
     const gateClearedAt = gateClearanceReadFor(pr.number, intentBlocked, (n) => ghIntentGateLastClearedAt(repo, n));
     const lastHeadAt = headClockReadFor(pr, me, (n) => ghPRLastHeadAt(repo, n));
     const risk = inboxRiskOpts(repo, pr);
+    const trustedAppSlug = resolveIntentGateAuditAuthorSlug().slug;
     const cl = classifyPR(pr, me, {
       staleHours,
       unresolvedThreads,
@@ -16116,7 +16419,8 @@ function collectInboxPrRows(repo, me, opts) {
       headSha: pr.headRefOid,
       lastHeadAt,
       humanApproversAtHead: risk.humanApproversAtHead,
-      riskParked: risk.riskParked
+      riskParked: risk.riskParked,
+      trustedAppSlug
     });
     const row = minePrRow(pr, cl, { unresolvedThreads, degraded, parentIsEscalated, parentWasEscalatedFor });
     if (risk.riskTier)

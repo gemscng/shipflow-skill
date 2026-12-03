@@ -40,5 +40,7 @@ word caps) never block.
 
 Then attach the evidence: the create command prints a `💡 evidence:` line with the `issue evidence` command for this PR — submit **all possible states added, deleted, and updated in the current code changes** (one labeled before/after screenshot pair per added, updated, or deleted UI state, or the test summary covering all added/deleted/updated states when there is no UI surface). Run it (`/shipflow-evidence`); an Evidence section in the body with nothing attached is a claim, not evidence (#1487). If a UI surface is behind a login wall, render it locally in dev mode with fake/fixture data (revert any temporary stub before committing; never ask the user to sign in — `references/browser-testing.md` §3).
 
+After attaching evidence on a non-draft PR (when `auto-fix` is on), wait for ShipFlow's review with `renaiss-shipflow pr await-review <pr> --timeout-minutes 10 --max-polls 20 --full --json` (bounded: at most one await per pushed head — on exit 11 pending, stop waiting and report the PR rather than re-polling). If `needsFix: true` (inline `threads[]` or advisory `bodyOnlyFindings[]`), fix all valid findings, re-test, commit via `shipflow:smart-commit`, push, resolve inline threads (`pr resolve --reason "fixed in <sha>"`), and re-await review until clean (capped at `max-fix-attempts` rounds per session, default 3).
+
 <!-- Codex CLI custom prompt (generated from .claude/commands/shipflow-pr.md).
      Install per codex/README.md; harness adaptation: skills/shipflow/references/codex.md -->
