@@ -204,7 +204,11 @@ screens, cards and payouts, never table names or routes; those go in
    `shipflow:smart-commit` without pausing for commit-plan confirmation, push,
    open with `pr create --lint=strict --issue N` unless this branch already has
    an open PR (`--partial` for a slice; its footer links the issue — do not
-   hand-write `Fixes #N`), and attach evidence (`issue evidence N --pr <P>`).
+   hand-write `Fixes #N`), and **always attach proof** via
+   `issue evidence N --pr <P>` (read `shipflow-evidence` first: pass
+   `--before` + `--after` screenshots for every added/updated/deleted UI state,
+   or `--file <summary.txt>` for non-UI diffs; never pass `--caption` alone and
+   never skip or finish the turn if `issue evidence` exits non-zero).
    When `--issue` is omitted and
    `auto-relate-pr` is on (default when `issue-track` is `auto`; toggle with
    `config set auto-relate-pr true|false` or `--auto-relate` /
