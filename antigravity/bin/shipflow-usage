@@ -193,6 +193,12 @@ function parseArgs(argv) {
       opts.source = argv[++i];
     } else if (a.startsWith("--source=")) {
       opts.source = a.slice(9);
+    } else if (a === "--model" || a === "--group") {
+      opts[a.slice(2)] = argv[i + 1] !== undefined && !argv[i + 1].startsWith("--") ? argv[++i] : "";
+    } else if (a.startsWith("--model=")) {
+      opts.model = a.slice(8);
+    } else if (a.startsWith("--group=")) {
+      opts.group = a.slice(8);
     } else if (a === "--text" || a === "--json" || a === "--dry-run") {
       opts[a.slice(2)] = true;
     } else {
@@ -360,22 +366,155 @@ function cmdCheck(opts) {
   return emitCheck(result, opts);
 }
 
-// agy reports quota by model group. Use the highest utilization across
-// reported buckets, preserving each bucket's own reset time.
+function normalizeAntigravityName(value) {
+  return String(value || "")
+    .trim()
+    .replace(/\s*\((?:low|medium|high|xhigh|max)\)\s*$/i, "")
+    .replace(/-(?:low|medium|high|xhigh|max)$/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function antigravitySettingsPath() {
+  const appDir = envNum(process.env.ANTIGRAVITY_APP_DATA_DIR) || path.join(HOME, ".gemini", "antigravity-cli");
+  return path.join(appDir, "settings.json");
+}
+
+function antigravityActiveModel(opts) {
+  const explicit = envNum(opts.model) || envNum(process.env.SHIPFLOW_ANTIGRAVITY_MODEL);
+  if (explicit) return explicit.trim();
+  const settings = readJSON(antigravitySettingsPath());
+  return settings && typeof settings.model === "string" && settings.model.trim() ? settings.model.trim() : null;
+}
+
+function antigravityBucketPrefixes(group) {
+  const prefixes = new Set();
+  for (const b of Array.isArray(group && group.buckets) ? group.buckets : []) {
+    if (!b || typeof b.id !== "string") continue;
+    const id = b.id.trim().toLowerCase();
+    if (!id) continue;
+    prefixes.add(id);
+    const head = id.split(/[-_]/)[0];
+    if (head) prefixes.add(head);
+  }
+  return prefixes;
+}
+
+function antigravityGroupModels(group) {
+  const desc = typeof (group && group.description) === "string" ? group.description : "";
+  if (!desc) return [];
+  const colon = desc.lastIndexOf(":");
+  const list = colon >= 0 ? desc.slice(colon + 1) : desc;
+  return list
+    .split(",")
+    .map((item) => normalizeAntigravityName(item))
+    .filter(Boolean);
+}
+
+function matchAntigravityGroupFilter(groups, rawFilter) {
+  const raw = String(rawFilter || "").trim().toLowerCase();
+  if (raw === "all" || raw === "*") return { groups, label: "all" };
+  const norm = normalizeAntigravityName(raw);
+  const matched = groups.filter((group) => {
+    const groupNorm = normalizeAntigravityName(group && group.name);
+    const groupTokens = groupNorm ? groupNorm.split(" ") : [];
+    const prefixes = antigravityBucketPrefixes(group);
+    return (norm && (groupNorm === norm || groupTokens.includes(norm))) || prefixes.has(raw) || (norm && prefixes.has(norm));
+  });
+  if (!matched.length) return null;
+  const names = matched.map((g) => (g && typeof g.name === "string" ? g.name.trim() : "")).filter(Boolean);
+  return { groups: matched, label: names.length ? names.join(", ") : rawFilter.trim() };
+}
+
+function matchAntigravityGroupsForModel(groups, model) {
+  const norm = normalizeAntigravityName(model);
+  if (!norm) return null;
+
+  // 1. Exact match against each group's reported model list (`description`).
+  const byDescription = groups.filter((g) => antigravityGroupModels(g).includes(norm));
+  if (byDescription.length) return byDescription;
+
+  // 2. Model family fallback against group name and bucket ID prefix.
+  const isGemini = /\b(?:gemini|orchestrator)\b/.test(norm);
+  const isThirdParty = /\b(?:claude|sonnet|opus|haiku|anthropic|gpt|openai|chatgpt|o1|o3|o4)\b/.test(norm);
+  const byFamily = groups.filter((group) => {
+    const name = String((group && group.name) || "");
+    const prefixes = antigravityBucketPrefixes(group);
+    if (isGemini) return /\bgemini\b/i.test(name) || prefixes.has("gemini");
+    if (isThirdParty) return /\b(?:claude|gpt|3p)\b/i.test(name) || prefixes.has("3p");
+    const first = norm.split(" ")[0];
+    const nameTokens = normalizeAntigravityName(name).split(" ");
+    return Boolean(first) && (nameTokens.includes(first) || prefixes.has(first));
+  });
+  return byFamily.length ? byFamily : null;
+}
+
+// agy reports quota by model group (e.g. Gemini Models vs Claude and GPT models).
+// Scope to the active model's group (or explicit --group / --model override) so an
+// exhausted unrelated model group does not pause a session that still has quota.
+// Unknown or unconfigured models fail closed across all groups.
 function cmdCheckAntigravity(opts) {
   const thresholds = gateThresholds(opts);
   if (!thresholds) return 1;
+  if (opts.group !== undefined && !String(opts.group).trim()) {
+    process.stderr.write("shipflow-usage: --group requires a non-empty group name\n");
+    return 1;
+  }
+  if (opts.model !== undefined && !String(opts.model).trim()) {
+    process.stderr.write("shipflow-usage: --model requires a non-empty model name\n");
+    return 1;
+  }
   const now = nowSeconds();
   const proc = spawnSync(process.env.ANTIGRAVITY_BIN || "agy", ["-p", "/usage", "--output-format", "json"], {
     encoding: "utf8", timeout: 15000, killSignal: "SIGKILL",
   });
-  let snapshot;
+  let reportGroups;
   try {
     const report = JSON.parse(proc.stdout);
     if (proc.status !== 0 || report.status !== "SUCCESS") throw new Error("agy /usage failed");
+    reportGroups = report && report.command && report.command.data && report.command.data.groups;
+    if (!Array.isArray(reportGroups) || !reportGroups.length) throw new Error("missing quota groups");
+  } catch {
+    const result = evaluate(null, { ...thresholds, now });
+    result.source = "antigravity";
+    result.reason = "cannot read Antigravity limits from agy -p /usage";
+    return emitCheck(result, opts);
+  }
+
+  const groupFilter = envNum(opts.group) || envNum(process.env.SHIPFLOW_ANTIGRAVITY_GROUP);
+  const activeModel = groupFilter ? null : antigravityActiveModel(opts);
+  let targetGroups = reportGroups;
+  let selectedGroupLabel = null;
+
+  if (groupFilter) {
+    const matched = matchAntigravityGroupFilter(reportGroups, groupFilter);
+    if (!matched) {
+      const available = reportGroups
+        .map((g) => (g && typeof g.name === "string" && g.name.trim() ? g.name.trim() : [...antigravityBucketPrefixes(g)].join("/")))
+        .filter(Boolean)
+        .join(", ");
+      process.stderr.write(`shipflow-usage: --group ${JSON.stringify(groupFilter.trim())} matched no Antigravity quota group (available: ${available || "none"})\n`);
+      return 1;
+    }
+    targetGroups = matched.groups;
+    selectedGroupLabel = matched.label;
+  } else if (activeModel) {
+    const matched = matchAntigravityGroupsForModel(reportGroups, activeModel);
+    if (matched) {
+      targetGroups = matched;
+      const names = matched.map((g) => (g && typeof g.name === "string" ? g.name.trim() : "")).filter(Boolean);
+      selectedGroupLabel = names.length ? names.join(", ") : null;
+    }
+  }
+
+  let snapshot;
+  try {
     const windows = {};
-    for (const group of report.command.data.groups) {
+    for (const group of targetGroups) {
+      if (!group || !Array.isArray(group.buckets)) continue;
       for (const bucket of group.buckets) {
+        if (!bucket || bucket.disabled) continue;
         const remaining = bucket.remaining_fraction;
         if (!bucket.id || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue;
         const reset = Date.parse(bucket.reset_time);
@@ -387,6 +526,8 @@ function cmdCheckAntigravity(opts) {
     }
     if (!Object.keys(windows).length) throw new Error("no readable quota buckets");
     snapshot = { source: "antigravity", recorded_at: new Date(now * 1000).toISOString(), has_limits: true, windows };
+    if (activeModel) snapshot.model = activeModel;
+    if (selectedGroupLabel) snapshot.group = selectedGroupLabel;
   } catch {
     const result = evaluate(null, { ...thresholds, now });
     result.source = "antigravity";
@@ -396,6 +537,8 @@ function cmdCheckAntigravity(opts) {
   writeJSONAtomic(SNAPSHOT, snapshot);
   const result = evaluate(snapshot, { ...thresholds, now });
   result.source = "antigravity";
+  if (activeModel) result.model = activeModel;
+  if (selectedGroupLabel) result.group = selectedGroupLabel;
   return emitCheck(result, opts);
 }
 
@@ -593,6 +736,7 @@ function usageSource(opts) {
   if (["codex", "claude", "antigravity"].includes(raw)) return raw;
   if (raw) return null;
   if (process.env.CODEX_SANDBOX || process.env.CODEX_THREAD_ID) return "codex";
+  if (process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID) return "antigravity";
   return "claude";
 }
 
@@ -909,9 +1053,9 @@ async function main() {
     }
     default:
       process.stderr.write(
-        "usage: shipflow-usage record | check [--max N] [--max-age SECONDS] [--text] | " +
+        "usage: shipflow-usage record | check [--max N] [--max-age SECONDS] [--model NAME] [--group NAME|all] [--text] | " +
           "limit-reset [--max N] [--reset-at N] [--dry-run] [--text] | install-statusline [--dry-run] | show\n" +
-          "       [--source codex|claude|antigravity]  (default: $SHIPFLOW_USAGE_SOURCE, else codex inside a Codex shell, else claude)\n",
+          "       [--source codex|claude|antigravity]  (default: $SHIPFLOW_USAGE_SOURCE, else codex/antigravity from shell env, else claude)\n",
       );
       return 1;
   }
