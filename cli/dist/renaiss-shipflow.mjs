@@ -3453,7 +3453,15 @@ function reviewSettle(input) {
   return { settled: false, remainingMs, reason: "pending" };
 }
 function mergeDecision(pr, me, opts) {
-  const cl = classifyPR(pr, me, { staleHours: opts.staleHours, nowMs: opts.nowMs, unresolvedThreads: opts.unresolvedThreads, intentBlocked: opts.intentBlocked, headSha: opts.headSha });
+  const cl = classifyPR(pr, me, {
+    staleHours: opts.staleHours,
+    nowMs: opts.nowMs,
+    unresolvedThreads: opts.unresolvedThreads,
+    intentBlocked: opts.intentBlocked,
+    headSha: opts.headSha,
+    trustedAppSlug: opts.trustedAppSlug
+  });
+  const shipflowReview = parseShipFlowReviewForHead(pr, opts.headSha ?? pr.headRefOid, opts.trustedAppSlug);
   const blockers = [];
   if (opts.policy === "manual")
     blockers.push("merge-policy is manual (human merge required)");
@@ -3474,7 +3482,7 @@ function mergeDecision(pr, me, opts) {
       blockers.push("no CI checks to confirm (set require-ci=false to allow)");
     }
   }
-  if (pr.reviewDecision === "CHANGES_REQUESTED")
+  if (pr.reviewDecision === "CHANGES_REQUESTED" || shipflowReview?.requestsChanges)
     blockers.push("changes requested");
   if ((opts.unresolvedThreads ?? 0) > 0)
     blockers.push(`${opts.unresolvedThreads} unresolved review thread(s) — address + resolve them first`);
@@ -5407,6 +5415,10 @@ function ghPRReviewsView(repo, number) {
   const out = _exec(`gh pr view ${number} --repo ${shellQuote(repo)} --json state,headRefOid,reviews`, { stdio: ["ignore", "pipe", "ignore"] }).toString();
   return JSON.parse(out);
 }
+function ghPRMonitorView(repo, number) {
+  const out = _exec(`gh pr view ${number} --repo ${shellQuote(repo)} --json ${MONITOR_PR_FIELDS}`).toString();
+  return JSON.parse(out);
+}
 function ghPRHeadOid(repo, number) {
   try {
     const out = _exec(`gh pr view ${number} --repo ${shellQuote(repo)} --json headRefOid`).toString();
@@ -5702,7 +5714,7 @@ function ghReplyToReviewThread(threadId, body) {
   const m = "mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}}}";
   _exec(`gh api graphql -f query=${shellQuote(m)} -f t=${shellQuote(threadId)} -f b=${shellQuote(body)}`, { stdio: ["ignore", "pipe", "pipe"] });
 }
-var FIELDS = "number,title,body,state,labels,assignees,url,createdAt", ISSUE_READ_ANSWERED_PATTERNS, SHIPFLOW_TRIAGED_MARKER, VIA_SHIPFLOW_LABEL, DETAIL_FIELDS, MATCHABLE_PR_FIELDS = "number,title,body,headRefName,baseRefName,isDraft,url,author,closingIssuesReferences", HeadCommitMismatchError, PR_FIELDS = "number,title,body,headRefName,baseRefName,url,isDraft,reviewDecision,mergeable,labels,reviews,comments,statusCheckRollup,closingIssuesReferences,createdAt,updatedAt,author,isCrossRepository,headRepositoryOwner,headRefOid,mergedAt", GH_GRAPHQL_PAGE_MAX = 100, LIST_BY_LABEL_FIELDS, LABEL_COLORS, LABEL_PREFIX_COLORS, BODY_REVISION_PAGE_CAP = 50;
+var FIELDS = "number,title,body,state,labels,assignees,url,createdAt", ISSUE_READ_ANSWERED_PATTERNS, SHIPFLOW_TRIAGED_MARKER, VIA_SHIPFLOW_LABEL, DETAIL_FIELDS, MATCHABLE_PR_FIELDS = "number,title,body,headRefName,baseRefName,isDraft,url,author,closingIssuesReferences", HeadCommitMismatchError, PR_FIELDS = "number,title,body,headRefName,baseRefName,url,isDraft,reviewDecision,mergeable,labels,reviews,comments,statusCheckRollup,closingIssuesReferences,createdAt,updatedAt,author,isCrossRepository,headRepositoryOwner,headRefOid,mergedAt", GH_GRAPHQL_PAGE_MAX = 100, LIST_BY_LABEL_FIELDS, MONITOR_PR_FIELDS = "state,isDraft,headRefName,baseRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,reviews,url,title", LABEL_COLORS, LABEL_PREFIX_COLORS, BODY_REVISION_PAGE_CAP = 50;
 var init_gh = __esm(() => {
   init_sh();
   init_shipflow_contract_data();
@@ -14071,6 +14083,174 @@ import { closeSync, existsSync as existsSync3, lstatSync, openSync, readFileSync
 import { createHash as createHash3 } from "node:crypto";
 import { join as join4 } from "node:path";
 import { hostname as hostname3 } from "node:os";
+
+// src/pr-monitor.ts
+init_pr_state();
+var DEFAULT_NO_CI_GRACE_MS = 60000;
+function extractFailingChecks(checks) {
+  if (!checks?.length)
+    return [];
+  const out = [];
+  for (const c of checks) {
+    if (classifyCheck(c) !== "failing")
+      continue;
+    const name = (c.name || c.context || "unknown").trim();
+    const status = (c.status || c.state || "").trim();
+    const conclusion = (c.conclusion || c.state || "").trim();
+    const workflow = c.workflowName?.trim() || undefined;
+    const url = (c.detailsUrl || c.targetUrl || "").trim() || undefined;
+    out.push({
+      name,
+      ...workflow ? { workflow } : {},
+      status,
+      conclusion,
+      ...url ? { url } : {}
+    });
+  }
+  return out;
+}
+function evaluatePrMonitorSnapshot(input) {
+  const prState = (input.pr.state ?? "OPEN").trim().toUpperCase();
+  const mergeable = (input.pr.mergeable ?? "").trim().toUpperCase();
+  const reviewDecision = (input.pr.reviewDecision ?? "").trim().toUpperCase();
+  const currentHeadSha = commitSha(input.pr.headRefOid);
+  if (prState === "MERGED" || prState === "CLOSED") {
+    return {
+      status: "closed",
+      done: true,
+      needsFix: false,
+      action: "none",
+      verdict: prState.toLowerCase(),
+      reasons: [],
+      pendingReasons: [],
+      ciState: "none",
+      failingChecks: [],
+      conflicting: false,
+      mergeable,
+      reviewDecision,
+      shipflowReview: null,
+      currentHeadSha
+    };
+  }
+  const ciState = ciStateOf(input.pr.statusCheckRollup);
+  const failingChecks = extractFailingChecks(input.pr.statusCheckRollup);
+  const conflicting = mergeable === "CONFLICTING";
+  if (currentHeadSha && currentHeadSha !== input.targetHead) {
+    return {
+      status: "head_moved",
+      done: true,
+      needsFix: false,
+      action: "none",
+      verdict: "head_moved",
+      reasons: ["head_moved"],
+      pendingReasons: [],
+      ciState,
+      failingChecks,
+      conflicting,
+      mergeable,
+      reviewDecision,
+      shipflowReview: null,
+      currentHeadSha
+    };
+  }
+  const shipflowReview = parseShipFlowReviewForHead({ reviews: input.pr.reviews ?? [], headRefOid: input.targetHead }, input.targetHead, input.trustedAppSlug);
+  const reasons = [];
+  if (conflicting)
+    reasons.push("merge_conflict");
+  if (ciState === "failing")
+    reasons.push("ci_failing");
+  if (reviewDecision === "CHANGES_REQUESTED")
+    reasons.push("changes_requested");
+  if (shipflowReview?.requestsChanges)
+    reasons.push("shipflow_changes_requested");
+  if ((shipflowReview?.bodyOnlyFindings.length ?? 0) > 0 && !shipflowReview?.requestsChanges) {
+    reasons.push("shipflow_body_findings");
+  }
+  if (input.unresolvedThreads > 0)
+    reasons.push("unresolved_threads");
+  if (reasons.length > 0) {
+    const action = conflicting ? "fix_conflict" : ciState === "failing" ? "fix_ci" : "fix_review";
+    const verdict = shipflowReview ? shipflowReview.verdict : conflicting ? "conflict" : ciState === "failing" ? "ci_failing" : "request_changes";
+    return {
+      status: "needs_fix",
+      done: true,
+      needsFix: true,
+      action,
+      verdict,
+      reasons,
+      pendingReasons: [],
+      ciState,
+      failingChecks,
+      conflicting,
+      mergeable,
+      reviewDecision,
+      shipflowReview,
+      currentHeadSha: currentHeadSha ?? input.targetHead
+    };
+  }
+  const noCiGraceMs = Math.max(0, input.noCiGraceMs ?? DEFAULT_NO_CI_GRACE_MS);
+  const withinGrace = !input.once && input.elapsedMs < noCiGraceMs;
+  const pendingReasons = [];
+  const warnings = [];
+  if (mergeable === "UNKNOWN" && withinGrace) {
+    pendingReasons.push("mergeability_pending");
+  }
+  if (ciState === "pending") {
+    pendingReasons.push("ci_pending");
+  } else if (ciState === "none") {
+    if (withinGrace) {
+      pendingReasons.push("ci_starting");
+    } else if (input.requireCi) {
+      warnings.push("no CI checks reported for this head");
+    }
+  }
+  const waitReview = input.waitForShipFlowReview && !input.pr.isDraft;
+  if (input.waitForShipFlowReview && input.pr.isDraft) {
+    warnings.push("PR is draft — not waiting for ShipFlow review");
+  }
+  if (waitReview && !shipflowReview) {
+    pendingReasons.push("shipflow_review_pending");
+  }
+  const warning = warnings.length > 0 ? warnings.join("; ") : undefined;
+  if (pendingReasons.length > 0) {
+    return {
+      status: "pending",
+      done: false,
+      needsFix: false,
+      action: "none",
+      verdict: "pending",
+      reasons: [],
+      pendingReasons,
+      ciState,
+      failingChecks: [],
+      conflicting: false,
+      mergeable,
+      reviewDecision,
+      shipflowReview,
+      currentHeadSha: currentHeadSha ?? input.targetHead,
+      ...warning ? { warning } : {}
+    };
+  }
+  return {
+    status: "clean",
+    done: true,
+    needsFix: false,
+    action: "none",
+    verdict: shipflowReview?.verdict ?? "clean",
+    reasons: [],
+    pendingReasons: [],
+    ciState,
+    failingChecks: [],
+    conflicting: false,
+    mergeable,
+    reviewDecision,
+    shipflowReview,
+    currentHeadSha: currentHeadSha ?? input.targetHead,
+    ...warning ? { warning } : {}
+  };
+}
+
+// src/commands/pr.ts
 init_shipflow_contract_data();
 init_sh();
 init_pr_state();
@@ -14497,6 +14677,7 @@ async function automergeOnce(ctx, repo, number, opts) {
   const risk = readRiskGate(repo, number, prView, headSha);
   const riskTier = risk.tier;
   const riskReason = risk.reason;
+  const trustedAppSlug = resolveIntentGateAuditAuthorSlug().slug;
   const decide = (head, at) => mergeDecision(prView, me, {
     policy,
     requireCi: resolveRequireCi(),
@@ -14510,7 +14691,8 @@ async function automergeOnce(ctx, repo, number, opts) {
     nowMs: at,
     settleReviews,
     headSha,
-    risk
+    risk,
+    trustedAppSlug
   });
   const decision = decide(lastHeadAt, nowMs);
   const blockers = threads.unavailable ? ["review threads unavailable", ...decision.blockers] : decision.blockers;
@@ -14762,7 +14944,7 @@ ${footer}` : footer;
     const surface = !changed.ok ? "unknown" : hasVisibleSurface(changed.paths) ? "visible" : "none";
     console.warn(evidenceReminder(created.number, issueNumber || undefined, surface));
     if (!opts.loopReview && !opts.draft && resolveAutoFix()) {
-      console.warn(`\uD83D\uDCA1 review: await ShipFlow's review and auto-fix findings: renaiss-shipflow pr await-review ${created.number} --json`);
+      console.warn(`\uD83D\uDCA1 monitor: watch CI, conflicts, and reviews and auto-fix findings: renaiss-shipflow pr monitor ${created.number} --full --json`);
     }
   }));
   pr.command("merge <number>").description("Merge a PR; signals ShipFlow (no downstream cascade)").option("--mode <mode>", "squash | merge | rebase", "squash").option("--keep-branch", "Don't delete the head branch").option("--json", "Output JSON").option("--yaml", "Output YAML").action(runAction(async (numberStr, opts) => {
@@ -14840,7 +15022,7 @@ ${footer}` : footer;
     const freshness = ghPRFreshness(repo, prView);
     const lastHead = lastHeadAtOrBlock(repo, number);
     const risk = readRiskGate(repo, number, prView, headSha);
-    const decision = mergeDecision(prView, me, { policy, requireCi: resolveRequireCi(), staleHours, unresolvedThreads, intentBlocked: gate.blocked, intentBlockedBy: gate.blockedBy, behindBy: freshness.behindBy, freshnessUnresolvable: freshness.unresolvable, lastHeadAt: lastHead.unavailable ? null : lastHead.lastHeadAt, settleReviews: threads.settleReviews ?? [], headSha, risk });
+    const decision = mergeDecision(prView, me, { policy, requireCi: resolveRequireCi(), staleHours, unresolvedThreads, intentBlocked: gate.blocked, intentBlockedBy: gate.blockedBy, behindBy: freshness.behindBy, freshnessUnresolvable: freshness.unresolvable, lastHeadAt: lastHead.unavailable ? null : lastHead.lastHeadAt, settleReviews: threads.settleReviews ?? [], headSha, risk, trustedAppSlug: resolveIntentGateAuditAuthorSlug().slug });
     const blockers = threads.unavailable ? ["review threads unavailable", ...decision.blockers] : decision.blockers;
     const wouldMerge = decision.wouldMerge && !threads.unavailable;
     const out = {
@@ -15358,11 +15540,8 @@ Address + resolve them (pr resolve), then approve (or --force).`));
     if (unknown.length)
       throw new Error(`Unresolved review thread(s) not found: ${unknown.join(", ")}. Refresh pr reviews before acting.`);
     const selected = selectedIds.size ? census.unresolved.filter((t) => selectedIds.has(t.id)) : census.unresolved;
-    let shipflowReview = null;
-    try {
-      const revView = ghPRReviewsView(repo, number);
-      shipflowReview = parseShipFlowReviewForHead(revView, revView.headRefOid, resolveIntentGateAuditAuthorSlug().slug);
-    } catch {}
+    const revView = ghPRReviewsView(repo, number);
+    const shipflowReview = parseShipFlowReviewForHead(revView, revView.headRefOid, resolveIntentGateAuditAuthorSlug().slug);
     const out = {
       number,
       blocking: census.blocking || Boolean(shipflowReview?.requestsChanges),
@@ -15496,12 +15675,10 @@ ShipFlow review (${shipflowReview.headSha.slice(0, 8)}): NEEDS CHANGES — ${shi
     }
     const isClosed = prState === "MERGED" || prState === "CLOSED";
     let threads = [];
-    let census = reviewThreadCensus([], ghCurrentLogin());
+    let census = reviewThreadCensus([], "");
     if (!isClosed) {
-      try {
-        threads = ghReviewThreads(repo, number, { fullBodies: opts.full });
-        census = reviewThreadCensus(threads, ghCurrentLogin());
-      } catch {}
+      threads = ghReviewThreads(repo, number, { fullBodies: opts.full });
+      census = reviewThreadCensus(threads, ghCurrentLogin());
     }
     const elapsedSeconds = Math.round((Date.now() - started) / 1000);
     const status = isClosed ? "closed" : review ? "reviewed" : "pending";
@@ -15546,6 +15723,195 @@ ShipFlow review (${shipflowReview.headSha.slice(0, 8)}): NEEDS CHANGES — ${shi
       }
     }, { pretty: true });
     if (status === "pending")
+      process.exit(11);
+  }));
+  pr.command("monitor <number>").description("Monitor a single PR's CI checks, merge conflicts, native/advisory reviews, and inline threads (bounded) — wakes immediately on failures/findings or close; exit 0 resolved, exit 11 still pending").option("--repo <fullname>", "Override target repo").option("--head <sha>", "Target head SHA to monitor (defaults to the PR's current headRefOid)").option("--once", "Run one snapshot poll and exit immediately without sleeping (for scheduled single-PR checks)").option("--timeout-minutes <n>", "Bounded wait ceiling in minutes (default 10, max 30)", "10").option("--interval-seconds <n>", "Poll interval in seconds (default 30, max 300)", "30").option("--max-polls <n>", "Maximum poll attempts (default 20, max 60)", "20").option("--ci-grace-seconds <n>", "Seconds to wait for CI checks to appear when none are reported yet (default 60, max 300)", "60").option("--no-wait-review", "Do not wait for ShipFlow's review on the current head before reporting clean").option("--full", "Include complete inline thread bodies and Further findings details").option("--json", "Output JSON").option("--yaml", "Output YAML").action(runAction(async (numberStr, opts) => {
+    const ctx = await loadGhCtx(program2, opts.repo);
+    const { number, repo } = resolveTarget(ctx, numberStr, opts);
+    const failUsage = (msg) => {
+      if (opts.json)
+        console.log(JSON.stringify({ error: msg }));
+      else
+        console.error(`⛔ ${msg}`);
+      process.exit(1);
+    };
+    if (Number.isNaN(number) || number <= 0) {
+      failUsage(`pr monitor: "${numberStr}" is not a PR number`);
+    }
+    const parseStrictInt = (raw, flag, min, max) => {
+      const trimmed = (raw ?? "").trim();
+      if (!/^\d+$/.test(trimmed)) {
+        failUsage(`pr monitor: invalid ${flag} "${raw}" (expected integer ${min}..${max})`);
+      }
+      const n = parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(n) || n < min) {
+        failUsage(`pr monitor: invalid ${flag} "${raw}" (expected integer >= ${min}, max ${max})`);
+      }
+      return Math.min(max, n);
+    };
+    const timeoutMinutes = parseStrictInt(opts.timeoutMinutes, "--timeout-minutes", 0, 30);
+    const intervalSeconds = parseStrictInt(opts.intervalSeconds, "--interval-seconds", 1, 300);
+    const maxPolls = parseStrictInt(opts.maxPolls, "--max-polls", 1, 60);
+    const ciGraceSeconds = parseStrictInt(opts.ciGraceSeconds, "--ci-grace-seconds", 0, 300);
+    const effectiveMaxPolls = opts.once ? 1 : maxPolls;
+    const timeoutMs = timeoutMinutes * 60000;
+    const intervalMs = intervalSeconds * 1000;
+    const noCiGraceMs = ciGraceSeconds * 1000;
+    const trustedSlug = resolveIntentGateAuditAuthorSlug().slug;
+    const requireCi = resolveRequireCi();
+    const waitForShipFlowReview = opts.waitReview !== false;
+    let targetHead = opts.head ? commitSha(opts.head) : null;
+    if (opts.head && !targetHead) {
+      failUsage(`pr monitor: invalid --head "${opts.head}" (expected 40-char commit SHA)`);
+    }
+    const started = Date.now();
+    let me = null;
+    let polls = 0;
+    let view = {};
+    let census = reviewThreadCensus([], "");
+    let evaluation = null;
+    for (;; ) {
+      polls++;
+      view = ghPRMonitorView(repo, number);
+      const prState = (view.state ?? "OPEN").trim().toUpperCase();
+      const isClosed = prState === "MERGED" || prState === "CLOSED";
+      const currentHead = commitSha(view.headRefOid);
+      if (isClosed) {
+        evaluation = evaluatePrMonitorSnapshot({
+          pr: view,
+          targetHead: targetHead ?? currentHead ?? "",
+          unresolvedThreads: 0,
+          trustedAppSlug: trustedSlug,
+          requireCi,
+          waitForShipFlowReview,
+          once: Boolean(opts.once),
+          elapsedMs: Date.now() - started,
+          noCiGraceMs
+        });
+        break;
+      }
+      if (!targetHead) {
+        targetHead = currentHead;
+      }
+      if (!targetHead) {
+        return failUsage(`pr monitor: could not resolve head SHA for PR #${number}`);
+      }
+      const resolvedHead = targetHead;
+      if (currentHead && currentHead !== resolvedHead) {
+        evaluation = evaluatePrMonitorSnapshot({
+          pr: view,
+          targetHead: resolvedHead,
+          unresolvedThreads: 0,
+          trustedAppSlug: trustedSlug,
+          requireCi,
+          waitForShipFlowReview,
+          once: Boolean(opts.once),
+          elapsedMs: Date.now() - started,
+          noCiGraceMs
+        });
+        break;
+      }
+      if (me === null)
+        me = ghCurrentLogin();
+      const threads = ghReviewThreads(repo, number, { fullBodies: opts.full });
+      census = reviewThreadCensus(threads, me);
+      evaluation = evaluatePrMonitorSnapshot({
+        pr: view,
+        targetHead: resolvedHead,
+        unresolvedThreads: census.unresolvedThreads,
+        trustedAppSlug: trustedSlug,
+        requireCi,
+        waitForShipFlowReview,
+        once: Boolean(opts.once),
+        elapsedMs: Date.now() - started,
+        noCiGraceMs
+      });
+      if (evaluation.done || opts.once || polls >= effectiveMaxPolls || Date.now() - started + intervalMs > timeoutMs) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    const ev = evaluation;
+    const elapsedSeconds = Math.round((Date.now() - started) / 1000);
+    const bodyOnlyFindings = ev.shipflowReview?.bodyOnlyFindings ?? [];
+    const payload = withProvenance({
+      number,
+      url: view.url ?? "",
+      headSha: targetHead ?? ev.currentHeadSha ?? null,
+      ...ev.currentHeadSha && targetHead && ev.currentHeadSha !== targetHead ? { currentHeadSha: ev.currentHeadSha } : {},
+      isDraft: Boolean(view.isDraft),
+      status: ev.status,
+      verdict: ev.verdict,
+      needsFix: ev.needsFix,
+      action: ev.action,
+      reasons: ev.reasons,
+      pendingReasons: ev.pendingReasons,
+      ciState: ev.ciState,
+      failingChecks: ev.failingChecks,
+      conflicting: ev.conflicting,
+      mergeable: ev.mergeable,
+      reviewDecision: ev.reviewDecision,
+      summary: ev.shipflowReview?.summary ?? "",
+      ...ev.shipflowReview ? { shipflowReview: ev.shipflowReview } : {},
+      unresolvedThreads: census.unresolvedThreads,
+      externalUnresolved: census.externalUnresolved,
+      threads: census.unresolved.map((t) => ({
+        id: t.id,
+        author: t.author,
+        path: t.path,
+        line: t.line,
+        body: t.body,
+        bodyTruncated: t.bodyTruncated ?? false
+      })),
+      bodyOnlyFindings,
+      ...ev.warning ? { warning: ev.warning } : {},
+      polls,
+      maxPolls: effectiveMaxPolls,
+      elapsedSeconds,
+      ...degradedField(ctx)
+    });
+    emit(opts, payload, () => {
+      const shortSha2 = (payload.headSha ?? "unknown").slice(0, 8);
+      if (ev.status === "closed") {
+        console.log(`ℹ️  PR #${number} is ${ev.verdict.toUpperCase()} — stopping monitor.`);
+        return;
+      }
+      if (ev.status === "head_moved") {
+        console.log(`↻ PR #${number}: head moved from ${shortSha2} to ${(ev.currentHeadSha ?? "unknown").slice(0, 8)} — re-monitor the new head.`);
+        return;
+      }
+      if (ev.status === "pending") {
+        console.log(`⏳ PR #${number} (${shortSha2}): pending (${ev.pendingReasons.join(", ")}) · ci=${ev.ciState} after ${polls}/${effectiveMaxPolls} poll(s), ${elapsedSeconds}s`);
+        if (ev.warning)
+          console.log(`  ⚠️  ${ev.warning}`);
+        return;
+      }
+      if (ev.status === "clean") {
+        console.log(`✅ PR #${number} (${shortSha2}): clean (${ev.verdict}) · ci=${ev.ciState} · 0 threads (${polls} poll(s), ${elapsedSeconds}s) — ready for human merge`);
+        if (ev.warning)
+          console.log(`  ⚠️  ${ev.warning}`);
+        return;
+      }
+      console.log(`✏️  PR #${number} (${shortSha2}): needs_fix (${ev.action}: ${ev.reasons.join(", ")}) · ci=${ev.ciState} · ${census.unresolvedThreads} thread(s) · ${bodyOnlyFindings.length} body-only finding(s) (${polls} poll(s), ${elapsedSeconds}s)`);
+      if (ev.conflicting) {
+        console.log(`  • [conflict] branch conflicts with ${view.baseRefName || "base"} — run: renaiss-shipflow pr sync ${number} --keep-conflicts`);
+      }
+      for (const c of ev.failingChecks) {
+        console.log(`  • [ci] ${c.workflow ? `${c.workflow} / ` : ""}${c.name} (${c.conclusion || c.status})${c.url ? ` — ${c.url}` : ""}`);
+      }
+      if (payload.summary)
+        console.log(`  ${payload.summary}`);
+      for (const t of payload.threads) {
+        console.log(`  • [thread ${t.id}] ${t.path}:${t.line ?? "?"} — ${t.body.split(`
+`)[0].slice(0, 100)}`);
+      }
+      for (const f of bodyOnlyFindings) {
+        console.log(`  • [body] ${f.path ? `${f.path}: ` : ""}${f.issue}`);
+        if (opts.full && f.detail)
+          console.log(`    ${f.detail}`);
+      }
+    }, { pretty: true });
+    if (ev.status === "pending")
       process.exit(11);
   }));
   pr.command("note <number>").description("Post a general PR comment WITH the loop marker — the loop's ONLY sanctioned free-text comment path (issue #603): an unmarked comment re-reads as a reporter correction on gated PRs (#477)").option("--repo <fullname>", "Override target repo").option("--body <text>", "Comment body (required)").option("--rework-from <commentId>", "Echo the acted-on comment id so the correction horizon moves (rework replies)").option("--json", "Output JSON").action(runAction(async (numberStr, opts) => {
@@ -16799,7 +17165,8 @@ function registerLoopCommand(program2) {
           intentBlocked: row.reasons.includes(REPORTER_REVIEW_REASON),
           behindBy: freshness.behindBy,
           freshnessUnresolvable: freshness.unresolvable,
-          headSha: pr.headRefOid
+          headSha: pr.headRefOid,
+          trustedAppSlug: resolveIntentGateAuditAuthorSlug().slug
         }));
       }
       return {

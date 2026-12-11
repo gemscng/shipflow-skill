@@ -46,7 +46,11 @@ orca worktree create \
 
 If you are already in a dedicated Orca task workspace for `#<n>`, stay in it —
 `renaiss-shipflow issue work <n> --json` and `renaiss-shipflow pr create --json
---lint=strict` link the task automatically.
+--lint=strict` link the task automatically. When `auto-pr` is active, stay in
+that workspace after opening the PR and attaching evidence to run the single-PR
+auto-monitor and fix cycle (`renaiss-shipflow pr monitor <pr> --timeout-minutes 10 --max-polls 20 --full --json`,
+plus a single-PR session cron on exit `11` pending, auto-cancelled on `clean` /
+`closed` / `max-fix-attempts`; never auto-merging).
 
 ## Loop mode (`/shipflow-loop`) in Orca — kept-open worker chats
 

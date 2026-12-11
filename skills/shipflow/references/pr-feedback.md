@@ -15,9 +15,10 @@ Selection limits output, never the global blocker count. A missing/stale
 thread ID is an error: refresh the worklist instead of assuming it was fixed.
 
 ```bash
+renaiss-shipflow pr monitor <n> --timeout-minutes 10 --max-polls 20 --full --json # unified single-PR monitor (CI, conflicts, native/advisory reviews, threads; --once for scheduled checks)
 renaiss-shipflow pr reviews <n> --json    # read-only query (like pr ready): parse blocking/unresolvedThreads + shipflowReview — rc is not the signal
 renaiss-shipflow pr reviews <n> --thread <id> --full --json # complete first finding; one or several selected IDs
-renaiss-shipflow pr await-review <n> --timeout-minutes 10 --max-polls 20 --full --json # bounded wait until ShipFlow reviews current head; returns threads[] + bodyOnlyFindings[]
+renaiss-shipflow pr await-review <n> --timeout-minutes 10 --max-polls 20 --full --json # bounded review-only wait until ShipFlow reviews current head; returns threads[] + bodyOnlyFindings[]
 gh pr view <n> --json comments,reviews,statusCheckRollup,headRefName # general discussion, verdicts, CI, branch — one read
 ```
 

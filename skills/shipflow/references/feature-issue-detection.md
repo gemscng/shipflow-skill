@@ -216,10 +216,18 @@ screens, cards and payouts, never table names or routes; those go in
    unambiguous, uncontested open issue from the PR title/outcome, links it
    automatically, and warns on related open PRs. For an already-open PR, inspect
    or apply its link with `renaiss-shipflow pr relate <pr> --apply --json`.
-6. When `auto-fix` is on (default when `auto-pr` is on), watch CI and automated
-   reviews after opening or pushing to the PR (`renaiss-shipflow pr ready <pr>
-   --json`, `renaiss-shipflow pr reviews <pr> --json`) and resolve actionable
-   findings up to `max-fix-attempts` (`references/pr-feedback.md`) without
+6. When `auto-fix` is on (default when `auto-pr` is on, or when `auto-pr` was
+   requested for this single issue unless `auto-fix` is explicitly `false`),
+   monitor CI checks, merge conflicts, native/advisory reviews, and inline
+   threads after opening or pushing to the PR with
+   `renaiss-shipflow pr monitor <pr> --timeout-minutes 10 --max-polls 20 --full --json`
+   (read-only point checks: `renaiss-shipflow pr ready <pr> --json`,
+   `renaiss-shipflow pr reviews <pr> --json`). Fix actionable failures/findings
+   and resolve threads up to `max-fix-attempts` (`references/pr-feedback.md`);
+   if `pr monitor` exits `11` (`pending`), register a single-PR session cron
+   (`CronCreate` on Claude Code, `schedule` on Antigravity) polling
+   `renaiss-shipflow pr monitor <pr> --once --full --json` every 5 min and
+   auto-cancelling on `clean`, `closed`, or `max-fix-attempts` — never
    auto-merging.
 
 ## Auto mode
